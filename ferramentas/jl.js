@@ -103,6 +103,16 @@ function tamStr(o, t) { if (!o) return '-'; var s = t.filter(function (x) { retu
 function num(v) { return v == null ? '-' : (Math.round(v * 100) / 100).toString().replace('.', ','); }
 function rs(v) { return v == null ? '-' : 'R$ ' + (Math.round(v * 100) / 100).toFixed(2).replace('.', ','); }
 function clone(x) { return JSON.parse(JSON.stringify(x)); }
+// estoque do corte = cortado − (em mãos + retornado das costuras dele) − perdas com tamanho daquele corte (igual ao app)
+function saldoCorte(S, o) {
+  var t = tamsDoLote(o), r = {};
+  t.forEach(function (x) { r[x] = Number((o.tamanhosCortados || {})[x] || 0); });
+  if (o.etapa !== 'corte' || o.status === 'enviado' || o.saldoZerado) { t.forEach(function (x) { r[x] = 0; }); return r; }
+  S.producao.forEach(function (p) { if (p.etapa !== 'costura' || p.loteCorteOrigemId !== o.id) return; var src = p.status === 'enviado' ? p.tamanhosEnviados : p.tamanhosRetornados; t.forEach(function (x) { r[x] -= Number((src || {})[x] || 0); }); });
+  (S.perdas || []).forEach(function (pd) { if (pd.loteCorteOrigemId !== o.id || !pd.tamanhos) return; t.forEach(function (x) { r[x] -= Number(pd.tamanhos[x] || 0); }); });
+  t.forEach(function (x) { if (r[x] < 0) r[x] = 0; });
+  return r;
+}
 function normTam(sistema, tam) {
   // aceita {"4":52} ou {"P":10}; valida tamanhos do sistema
   var lista = sistema === 'infantil' ? TI : TA, out = {};
@@ -258,10 +268,11 @@ OPS.envioCostura = function (c, a) {
   if (!cad) throw new Error('Costureira "' + a.funcionario + '" não está no Cadastro.');
   var o = a.id ? c.porId(a.id) : c.corte(a.codigo, function (x) { return x.status !== 'enviado'; });
   if (o.etapa !== 'corte' || o.status === 'enviado') throw new Error((o.codigoRevisao || o.id) + ': o corte ainda não retornou.');
-  var ja = S.producao.filter(function (x) { return x.loteCorteOrigemId === o.id; });
-  if (ja.length && !a.forcar) throw new Error(o.codigoRevisao + ' já foi enviado para costura (' + ja.map(function (x) { return x.funcionario; }).filter(function (v, i, s) { return s.indexOf(v) === i; }).join(', ') + '). Não vou duplicar.');
-  var tams = tamsDoLote(o), tam = a.tamanhos ? normTam(o.sistemaTamanho, a.tamanhos) : clone(o.tamanhosCortados || {});
-  tams.forEach(function (t) { if (Number(tam[t] || 0) > Number((o.tamanhosCortados || {})[t] || 0)) throw new Error('Tamanho ' + t + ': enviando ' + tam[t] + ' mas o corte rendeu ' + ((o.tamanhosCortados || {})[t] || 0) + '.'); });
+  // um corte pode ir em partes e para várias costureiras: o limite é o estoque (o que ainda não foi enviado)
+  var tams = tamsDoLote(o), est = saldoCorte(S, o);
+  if (somaTam(est, tams) <= 0 && !a.forcar) throw new Error((o.codigoRevisao || o.id) + ': não sobrou nada desse corte no estoque (tudo já foi para costura).');
+  var tam = a.tamanhos ? normTam(o.sistemaTamanho, a.tamanhos) : clone(est);
+  tams.forEach(function (t) { if (Number(tam[t] || 0) > Number(est[t] || 0) && !a.forcar) throw new Error('Tamanho ' + t + ': enviando ' + tam[t] + ' mas só tem ' + (est[t] || 0) + ' no estoque desse corte.'); });
   var produto = a.produto || o.produto, data = a.data || hojeBR();
   // grupos de preço: preço único ou por faixa de tamanho
   var grupos = [];
@@ -294,6 +305,7 @@ OPS.envioCostura = function (c, a) {
     L.push(n.codigoRevisao + ' · envio p/ ' + a.funcionario + ' · ' + n.produto + ' ' + (o.cor || '') + ' · ' + q + ' pç (' + tamStr(te, tams) + ') · ' + rs(g.valor) + '/pç');
   });
   if (!L.length) throw new Error('Nenhuma peça para enviar.');
+  var fica = saldoCorte(S, o); if (somaTam(fica, tams) > 0) L.push('Fica no estoque desse corte: ' + somaTam(fica, tams) + ' pç (' + tamStr(fica, tams) + ')');
   return { linhas: L, avisos: W, docs: ['producao'] };
 };
 
@@ -318,7 +330,7 @@ OPS.retornoCostura = function (c, a) {
     var pend = lote.tamanhosEnviados || {}, tR = {}, tP = {}, tS = {};
     tams.forEach(function (t) { var d = Number(pend[t] || 0), u = Math.min(d, rR[t] || 0); rR[t] -= u; var s = d - u, up = Math.min(s, rP[t] || 0); rP[t] -= up; tR[t] = u; tP[t] = up; tS[t] = s - up; });
     var qR = somaTam(tR, tams), qP = somaTam(tP, tams), qS = somaTam(tS, tams);
-    if (qP > 0) { var k = c.perdaNaoRetorno(lote, qP); S.perdas.push({ id: uid(), loteId: lote.id, data: dataRet, produto: lote.produto, quantidade: qP, valorMateriaPrima: k.valorMateriaPrima, valorCorte: k.valorCorte, motivo: 'Peça não retornou (perda)', valor: k.valorTotal, funcionario: a.funcionario }); perdaTot += qP; L.push(lote.codigoRevisao + ' · PERDA ' + qP + ' pç (' + tamStr(tP, tams) + ') ' + lote.produto + ' · prejuízo ' + rs(k.valorTotal)); }
+    if (qP > 0) { var k = c.perdaNaoRetorno(lote, qP); S.perdas.push({ id: uid(), loteId: lote.id, data: dataRet, produto: lote.produto, quantidade: qP, valorMateriaPrima: k.valorMateriaPrima, valorCorte: k.valorCorte, motivo: 'Peça não retornou (perda)', valor: k.valorTotal, funcionario: a.funcionario, tamanhos: clone(tP), loteCorteOrigemId: lote.loteCorteOrigemId || null }); perdaTot += qP; L.push(lote.codigoRevisao + ' · PERDA ' + qP + ' pç (' + tamStr(tP, tams) + ') ' + lote.produto + ' · prejuízo ' + rs(k.valorTotal)); }
     if (qR === 0 && qS === 0) { remover.push(lote.id); return; }
     if (qR > 0 && qS === 0) {
       lote.tamanhosRetornados = tR; lote.quantidadeRetornada = qR; lote.dataRetorno = dataRet; lote.status = 'retornado';
@@ -500,8 +512,8 @@ function consulta(modo, arg) {
     out.push('Banco atualizado em ' + b.versoes.producao);
     out.push('\n== CORTE EM ANDAMENTO ==');
     prod.filter(function (p) { return p.etapa === 'corte' && p.status === 'enviado'; }).forEach(function (p) { out.push(p.codigoRevisao + linha(p)); });
-    out.push('\n== CORTADO, AINDA NÃO FOI PARA COSTURA ==');
-    prod.filter(function (p) { return p.etapa === 'corte' && p.status !== 'enviado' && !prod.some(function (x) { return x.loteCorteOrigemId === p.id; }); }).forEach(function (p) { out.push(p.codigoRevisao + linha(p)); });
+    out.push('\n== NO ESTOQUE (cortado, falta enviar p/ costura) ==');
+    prod.filter(function (p) { return p.etapa === 'corte' && p.status !== 'enviado'; }).forEach(function (p) { var e = saldoCorte(S, p), t = tamsDoLote(p), n = somaTam(e, t); if (n > 0) out.push(p.codigoRevisao + '  ESTOQUE ' + n + ' pç (' + tamStr(e, t) + ') · ' + p.produto + ' · ' + (p.cor || '-') + ' · cortado ' + p.quantidadeRetornada + ' em ' + p.dataRetorno + ' · id ' + p.id); });
     out.push('\n== EM MÃOS DE CADA COSTUREIRA ==');
     var cs = {}; prod.filter(function (p) { return p.etapa === 'costura' && p.status === 'enviado'; }).forEach(function (p) { (cs[p.funcionario] = cs[p.funcionario] || []).push(p); });
     Object.keys(cs).forEach(function (k) { out.push(k + ': ' + cs[k].reduce(function (s, p) { return s + Number(p.quantidadeEnviada || 0); }, 0) + ' peças'); cs[k].forEach(function (p) { out.push('   ' + p.codigoRevisao + ' ' + p.produto + ' ' + tamStr(p.tamanhosEnviados, tamsDoLote(p)) + ' (desde ' + p.dataEnvio + ', ' + rs(p.valorUnit) + '/pç) id ' + p.id); }); });

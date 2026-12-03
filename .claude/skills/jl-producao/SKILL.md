@@ -36,7 +36,7 @@ Comandos:
 |---|---|---|
 | `envioCorte` | mandou bobinas pro cortador | `funcionario`, `data?`, `cores:[{cor, fornecedor, precoTecido?, precoRibana?, numeroPedido, bobinas:[{produto, sistema:"adulto"/"infantil", peso, pesoRibana, meta, tamanhos:["P","M"], valorUnit?}]}]` |
 | `retornoCorte` | voltou do corte | `codigo` (ou `id`), `tamanhos:{"P":60}`, `data?`, `pago?` (padrão true), `enviarPara?:"Mariani"` (já manda pra costureira) |
-| `envioCostura` | mandou um corte pra costureira | `funcionario`, `codigo` do corte, `tamanhos?` (padrão = o que foi cortado), `valorUnit?`, `data?` |
+| `envioCostura` | mandou um corte (ou parte dele) pra costureira | `funcionario`, `codigo` do corte, `tamanhos?` (padrão = tudo que está no estoque desse corte), `valorUnit?`, `data?` · Um corte pode ir em partes e para várias costureiras: um job por costureira; o limite é o estoque (seção NO ESTOQUE do `resumo`). |
 | `retornoCostura` | costureira trouxe peças | `funcionario`, `codigo?`, `tamanhos:{"4":52}`, `perdas?:{"6":2}` (não vão mais voltar), `pesoNaoCosturado?`, `data?`, `pago?` |
 | `revisao` | conferiu quantas prestaram | `id` (ou `codigo` se só houver um retorno aguardando), `aproveitaveis`, `pesoDescartado?` |
 | `pagamento` | pagou alguém | `funcionario`, `data?`, `aplicarCredito?` (padrão true) |

@@ -867,6 +867,75 @@ function showToast(msg){ const t=document.getElementById('toast'); t.textContent
 function escapeHtml(s){ return String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function isSameMonth(iso, ref){ if(!iso) return false; return iso.slice(0,7) === ref.slice(0,7); }
 function somaTam(obj, tams){ if(!obj) return 0; return (tams||TAMS).reduce((s,t)=>s+Number(obj[t]||0),0); }
+function tamsTexto(obj, tams){ return (tams||TAMS).filter(t=>Number((obj||{})[t])>0).map(t=>t+': '+obj[t]).join(' · '); }
+
+// Estoque de um corte: o que foi cortado e ainda NÃO foi para nenhuma costureira.
+// Calculado a partir do estado atual (envios em mãos + retornos + perdas daquele corte), então
+// excluir um envio devolve as peças pro estoque automaticamente.
+function saldoCorte(corte){
+  const tams = tamsDoLote(corte);
+  const tam = {};
+  tams.forEach(t=>{ tam[t] = Number(((corte && corte.tamanhosCortados)||{})[t]||0); });
+  if(!corte || corte.etapa!=='corte' || corte.status==='enviado' || corte.saldoZerado){
+    tams.forEach(t=>tam[t]=0); return {tam, total:0, tams};
+  }
+  producao.forEach(p=>{
+    if(p.etapa!=='costura' || p.loteCorteOrigemId!==corte.id) return;
+    const src = p.status==='enviado' ? p.tamanhosEnviados : p.tamanhosRetornados;
+    tams.forEach(t=>{ tam[t] -= Number((src||{})[t]||0); });
+  });
+  perdas.forEach(pd=>{
+    if(pd.loteCorteOrigemId!==corte.id || !pd.tamanhos) return;
+    tams.forEach(t=>{ tam[t] -= Number(pd.tamanhos[t]||0); });
+  });
+  tams.forEach(t=>{ if(tam[t]<0) tam[t]=0; });
+  return {tam, total:somaTam(tam, tams), tams};
+}
+
+// Preço da costureira para o produto: único, ou por faixa de tamanho ("Moletom Canguru Infantil 2 ao 8")
+function precoCostura(nome, produto){
+  const v = findRate(nome, produto);
+  if(v!==null) return {tipo:'unico', valor:Number(v)};
+  const f = config.find(c=>c.nome===nome);
+  if(!f) return null;
+  const base = String(produto||'').toLowerCase().trim();
+  const faixas = f.rates.map(r=>{
+    const m = r.produto.match(/^(.*\S)\s+(\d+)\s+ao\s+(\d+)\s*$/i);
+    if(!m || m[1].toLowerCase()!==base) return null;
+    return {produto:r.produto, de:Number(m[2]), ate:Number(m[3]), valor:Number(r.valor)};
+  }).filter(Boolean);
+  return faixas.length ? {tipo:'faixa', faixas} : null;
+}
+
+// Cria o(s) registro(s) de envio p/ costura a partir de um corte (um por faixa de preço, quando houver faixa)
+function criarEnviosCostura(corte, funcionario, tamanhos, dataEnvio, valorManual){
+  const tams = tamsDoLote(corte);
+  const preco = valorManual!=null ? {tipo:'unico', valor:Number(valorManual)} : (precoCostura(funcionario, corte.produto) || {tipo:'unico', valor:0});
+  const grupos = preco.tipo==='unico'
+    ? [{produto:corte.produto, valor:preco.valor, tams}]
+    : preco.faixas.map(f=>({produto:f.produto, valor:f.valor, tams:tams.filter(t=>Number(t)>=f.de && Number(t)<=f.ate)}));
+  const pesoTec = Number(corte.pesoBobinas||0), pesoRib = Number(corte.pesoRibana||0);
+  const criados = [];
+  grupos.forEach(g=>{
+    const te = {}; tams.forEach(t=>{ te[t] = g.tams.includes(t) ? Number(tamanhos[t]||0) : 0; });
+    const q = somaTam(te, tams); if(q<=0) return;
+    const n = {id:uid(), dataEnvio, etapa:'costura', funcionario, produto:g.produto, valorUnit:g.valor,
+      quantidadeEnviada:q, quantidadeRetornada:null, dataRetorno:null, valorTotal:0,
+      quantidadeAproveitavel:null, quantidadeNaoAproveitavel:0, valorCredito:0, creditoAplicado:false,
+      paga:false, dataPagamento:null, status:'enviado', sistemaTamanho:corte.sistemaTamanho};
+    n.envioGrupoId = n.id; n.tamanhosEnviados = te; n.quantidadeEnviadaOriginal = q; n.loteCorteOrigemId = corte.id;
+    n.custoCorteHerdado = corte.custoMateriaPrimaPorPeca!=null ? corte.custoMateriaPrimaPorPeca : null;
+    n.precoKgTecidoHerdado = corte.precoKgTecido!=null ? corte.precoKgTecido : null;
+    n.precoKgRibanaHerdado = corte.precoKgRibana!=null ? corte.precoKgRibana : null;
+    n.custoLaborCorteHerdado = corte.valorUnit!=null ? corte.valorUnit : null;
+    n.proporcaoTecidoHerdada = (pesoTec+pesoRib)>0 ? pesoTec/(pesoTec+pesoRib) : null;
+    n.codigoRevisao = corte.codigoRevisao || proximoCodigoRevisao();
+    n.insumosEnviados = {};
+    producao.push(n);
+    criados.push(n);
+  });
+  return criados;
+}
 
 function migrateLote(p){
   if(p.quantidadeAproveitavel===undefined){
@@ -1434,6 +1503,46 @@ function renderProducao(){
   </div>`;
   html += `<div class="field"><input id="producao_busca" placeholder="Buscar por código, produto ou costureira..." value="${escapeHtml(producaoBusca)}"></div>`;
 
+  // Painel rápido: o que está no estoque esperando costura e o que está com cada costureira
+  if(producaoFiltro==='ativos' && !producaoBusca.trim()){
+    const estoque = producao.filter(p=>p.etapa==='corte' && p.status!=='enviado')
+      .map(p=>({p, s:saldoCorte(p)})).filter(x=>x.s.total>0)
+      .sort((a,b)=>(b.p.dataRetorno||'').localeCompare(a.p.dataRetorno||''));
+    const emMaos = {};
+    producao.filter(p=>p.etapa==='costura' && p.status==='enviado').forEach(p=>{ (emMaos[p.funcionario] = emMaos[p.funcionario] || []).push(p); });
+    const nomesEmMaos = Object.keys(emMaos).sort();
+    const linhaPainel = 'display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 0; border-top:1px solid var(--border);';
+    html += `<div class="card" style="padding:12px 14px;">
+      <div class="item-title" style="margin-bottom:4px;">✂️ No estoque, esperando costura</div>`;
+    if(estoque.length===0) html += `<div class="item-note">Nada cortado parado no estoque.</div>`;
+    estoque.forEach(({p,s})=>{
+      html += `<div style="${linhaPainel}">
+        <div style="min-width:0;">
+          <div style="font-weight:600; font-size:13px;">${s.total} pç · ${escapeHtml(p.produto)}${p.cor?(' · '+escapeHtml(p.cor)):''}</div>
+          <div class="item-note" style="margin-top:2px;">${tamsTexto(s.tam, s.tams)}${p.codigoRevisao?(' · '+escapeHtml(p.codigoRevisao)):''}</div>
+        </div>
+        <button class="btn btn-primary" data-action="distribuirCorte" data-id="${p.id}" style="white-space:nowrap;">Enviar / dividir</button>
+      </div>`;
+    });
+    html += `<div class="item-title" style="margin:12px 0 4px;">🧵 Com as costureiras</div>`;
+    if(nomesEmMaos.length===0) html += `<div class="item-note">Nenhuma costureira com peças em mãos.</div>`;
+    nomesEmMaos.forEach(nome=>{
+      const lotes = emMaos[nome];
+      const total = lotes.reduce((s,p)=>s+Number(p.quantidadeEnviada||0),0);
+      const desde = lotes.reduce((m,p)=> (!m || (p.dataEnvio||'')<m) ? p.dataEnvio : m, null);
+      const dias = desde ? Math.max(0, Math.round((new Date(todayStr()) - new Date(desde))/86400000)) : 0;
+      const produtos = [...new Set(lotes.map(p=>{ const o = p.loteCorteOrigemId ? producao.find(x=>x.id===p.loteCorteOrigemId) : null; return p.produto.replace(/\s+\d+\s+ao\s+\d+\s*$/i,'') + (o && o.cor ? ' '+o.cor : ''); }))].join(', ');
+      html += `<div style="${linhaPainel}">
+        <div style="min-width:0;">
+          <div style="font-weight:600; font-size:13px;">${escapeHtml(nome)} · ${total} pç em mãos</div>
+          <div class="item-note" style="margin-top:2px;">${escapeHtml(produtos)} · desde ${fmtDateBR(desde)}${dias>0?(' ('+dias+' dia'+(dias>1?'s':'')+')'):''}</div>
+        </div>
+        <button class="btn btn-primary" data-action="receberCostureira" data-func="${encodeURIComponent(nome)}" style="white-space:nowrap;">Recebi peças</button>
+      </div>`;
+    });
+    html += `</div>`;
+  }
+
   if(producaoFiltroCostureira!=='todas'){
     lista = lista.filter(c=>c.costuraGrupos.some(g=>g[0].funcionario===producaoFiltroCostureira));
   }
@@ -1482,7 +1591,8 @@ function renderProducao(){
       const linhaCorte = abertoCorte
         ? `Corte: ${corte.pesoBobinas?corte.pesoBobinas+' kg':'-'} enviados (aguardando retorno)`
         : `Corte: retornou ${corte.quantidadeRetornada||0} pç${Number(corte.metaRendimentoBobina)>0?(' (meta '+corte.metaRendimentoBobina+')'):''}`;
-      html += `<div class="item-note" style="font-weight:600;">${linhaCorte}${abertoCorte?' <span class="tag tag-corte">em aberto</span>':''}</div>`;
+      const saldoCard = saldoCorte(corte);
+      html += `<div class="item-note" style="font-weight:600;">${linhaCorte}${abertoCorte?' <span class="tag tag-corte">em aberto</span>':''}${saldoCard.total>0?` <span class="tag tag-corte">${saldoCard.total} no estoque</span>`:''}</div>`;
     }
     c.costuraGrupos.forEach(g=>{
       const func = g[0].funcionario;
@@ -1518,9 +1628,14 @@ function renderProducao(){
       if(p.status!=='enviado'){
         html += `<div class="item-note">Retornaram ${p.quantidadeRetornada||0} peças · ${fmtMoney(p.valorTotal)} · ${p.paga?('pago em '+fmtDateBR(p.dataPagamento)):'pendente'}</div>`;
       }
+      const saldoP = saldoCorte(p);
+      const jaFoiCostura = producao.some(x=>x.etapa==='costura' && x.loteCorteOrigemId===p.id);
+      if(saldoP.total>0) html += `<div class="item-note" style="color:var(--corte); font-weight:600;">No estoque (falta enviar): ${saldoP.total} pç · ${tamsTexto(saldoP.tam, saldoP.tams)}</div>`;
       html += `<div class="item-actions">`;
       if(p.status==='enviado') html += `<button class="btn btn-primary" data-action="registrarRetorno" data-id="${p.id}">Registrar retorno</button>`;
-      if(p.status==='retornado' && !producao.some(x=>x.etapa==='costura' && x.loteCorteOrigemId===p.id)) html += `<button class="btn btn-primary" data-action="enviarParaCostureira" data-id="${p.id}">Enviar p/ costureira</button>`;
+      if(saldoP.total>0) html += `<button class="btn btn-primary" data-action="distribuirCorte" data-id="${p.id}">${jaFoiCostura?'Enviar o resto':'Enviar / dividir p/ costureiras'}</button>`;
+      if(saldoP.total>0 && jaFoiCostura) html += `<button class="btn" data-action="zerarSaldo" data-id="${p.id}">Não sobrou nada</button>`;
+      if(p.saldoZerado) html += `<button class="btn" data-action="reabrirSaldo" data-id="${p.id}">Reabrir estoque</button>`;
       html += `<button class="btn" data-action="editarLote" data-id="${p.id}">Editar</button>`;
       if(p.paga) html += `<button class="btn" data-action="desfazerPagamento" data-id="${p.id}">Desfazer pagamento</button>`;
       html += `<button class="btn btn-danger" data-action="delProducao" data-id="${p.id}" style="margin-left:auto;">Excluir</button>`;
@@ -2856,17 +2971,20 @@ function attachDynamicHandlers(){
         openEditarRevisaoForm(id);
       }else if(action==='editarLote'){
         openEditarLoteForm(id);
-      }else if(action==='enviarParaCostureira'){
+      }else if(action==='enviarParaCostureira' || action==='distribuirCorte'){
+        openDistribuirCorteForm(id);
+      }else if(action==='receberCostureira'){
+        openRetornoCostureirasForm(decodeURIComponent(el.dataset.func));
+      }else if(action==='zerarSaldo'){
         const p = producao.find(x=>x.id===id);
-        const jaEnviado = producao.some(x=>x.etapa==='costura' && x.loteCorteOrigemId===p.id);
-        if(jaEnviado){ showToast('Este lote de corte já foi enviado pra costureira. Veja o card da costura abaixo.'); return; }
-        const tam = p.tamanhosCortados || p.tamanhosSolicitados || {};
-        openProducaoForm({
-          produto: p.produto,
-          sistemaTamanho: p.sistemaTamanho,
-          tamanhos: tam,
-          loteCorteOrigemId: p.id
-        });
+        const s = saldoCorte(p);
+        if(!confirm('Dar baixa nas '+s.total+' peça(s) que aparecem no estoque deste corte ('+tamsTexto(s.tam, s.tams)+')? Use quando não sobrou mais nada de verdade.')) return;
+        p.saldoZerado = true;
+        await saveProducao(); render(); showToast('Estoque do corte zerado');
+      }else if(action==='reabrirSaldo'){
+        const p = producao.find(x=>x.id===id);
+        delete p.saldoZerado;
+        await saveProducao(); render(); showToast('Estoque do corte reaberto');
       }else if(action==='desfazerPagamento'){
         const p = producao.find(x=>x.id===id);
         p.paga = false; p.dataPagamento = null;
@@ -3292,7 +3410,7 @@ function openProducaoForm(prefill){
       campoEtapaEnvio.innerHTML = tamanhoInputsHtml('f_tamEnv') + `
         <div class="field"><label>Lote de corte de origem (opcional)</label><select id="f_loteCorteOrigem">
           <option value="">Não sei / não informar</option>
-          ${lotesCorteDisponiveis.map(x=>`<option value="${x.id}">${x.codigoRevisao?(x.codigoRevisao+' · '):''}${escapeHtml(x.produto)} · ${escapeHtml(x.cor||'-')} · ${fmtDateBR(x.dataRetorno)}${x.numeroLoteFornecedor?(' · pedido '+escapeHtml(x.numeroLoteFornecedor)):''}</option>`).join('')}
+          ${lotesCorteDisponiveis.map(x=>`<option value="${x.id}">${x.codigoRevisao?(x.codigoRevisao+' · '):''}${escapeHtml(x.produto)} · ${escapeHtml(x.cor||'-')} · ${fmtDateBR(x.dataRetorno)}${x.numeroLoteFornecedor?(' · pedido '+escapeHtml(x.numeroLoteFornecedor)):''} · estoque ${saldoCorte(x).total}</option>`).join('')}
         </select></div>
         <div class="field hint">Ligar ao lote de corte deixa o custo de matéria-prima exato desse lote (em vez de uma média) para calcular perdas depois.</div>
         ${insumosRelevantes.length>0 ? `
@@ -3422,6 +3540,11 @@ function openProducaoForm(prefill){
     if(novoLote.quantidadeEnviada<=0){ showToast('Informe a quantidade por tamanho'); return; }
     const loteOrigemSel = campoEtapaEnvio.querySelector('#f_loteCorteOrigem');
     const loteOrigemId = loteOrigemSel ? loteOrigemSel.value : '';
+    if(loteOrigemId){
+      const sc = saldoCorte(producao.find(x=>x.id===loteOrigemId));
+      const passou = tamsAtivos().filter(t=>Number(novoLote.tamanhosEnviados[t]||0) > Number(sc.tam[t]||0));
+      if(passou.length && !confirm('Passa do estoque desse corte nos tamanhos '+passou.join(', ')+' (estoque: '+(tamsTexto(sc.tam, sc.tams)||'vazio')+'). Registrar mesmo assim?')) return;
+    }
     novoLote.loteCorteOrigemId = loteOrigemId || null;
     if(loteOrigemId){
       const loteOrigem = producao.find(x=>x.id===loteOrigemId);
@@ -3448,6 +3571,124 @@ function openProducaoForm(prefill){
     });
     producao.push(novoLote);
     await saveProducao(); closeModal(); render(); showToast('Envio registrado');
+  };
+}
+
+// Envia um corte p/ uma ou várias costureiras de uma vez; o que não for enviado continua no estoque do corte
+function openDistribuirCorteForm(corteId){
+  const corte = producao.find(x=>x.id===corteId);
+  if(!corte){ showToast('Corte não encontrado'); return; }
+  const {tam:saldo, total, tams} = saldoCorte(corte);
+  if(total<=0){ showToast('Esse corte não tem mais peças no estoque'); return; }
+  const costureiras = config.filter(c=>c.etapa==='costura');
+  if(costureiras.length===0){ showToast('Cadastre uma costureira na aba Config'); return; }
+  const tamsComSaldo = tams.filter(t=>saldo[t]>0);
+  let linhas = [{func:'', tam:{}, valor:''}];
+
+  const precoTxt = nome => {
+    if(!nome) return '';
+    const pr = precoCostura(nome, corte.produto);
+    if(!pr) return null;
+    return pr.tipo==='unico' ? fmtMoney(pr.valor)+'/pç' : pr.faixas.map(f=>f.de+' ao '+f.ate+': '+fmtMoney(f.valor)).join(' · ');
+  };
+  const usado = t => linhas.reduce((s,l)=>s+Number(l.tam[t]||0),0);
+
+  openModal(`
+    <h3>Enviar p/ costura — ${escapeHtml(corte.produto)}${corte.cor?(' · '+escapeHtml(corte.cor)):''}</h3>
+    <div class="field hint">No estoque: <b>${total} pç</b> (${tamsTexto(saldo, tams)}). Pode mandar só uma parte e/ou dividir entre várias costureiras. O que não mandar agora fica no estoque pra enviar depois.</div>
+    <div class="field"><label>Data do envio</label><input id="dist_data" type="date" value="${todayStr()}"></div>
+    <div id="dist_linhas"></div>
+    <div style="display:flex; gap:8px; margin-bottom:12px;">
+      <button type="button" class="btn" id="dist_add" style="flex:1;">+ Outra costureira</button>
+      <button type="button" class="btn" id="dist_igual" style="flex:1;">Dividir igual</button>
+    </div>
+    <div class="card" style="padding:10px 12px; margin-bottom:12px;" id="dist_resumo"></div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal()">Cancelar</button>
+      <button class="btn btn-primary" id="dist_salvar">Registrar envio</button>
+    </div>
+  `);
+  const box = document.getElementById('dist_linhas');
+
+  function atualizarResumo(){
+    const sobra = {}; let erro = false;
+    tamsComSaldo.forEach(t=>{ sobra[t] = saldo[t] - usado(t); if(sobra[t]<0) erro = true; });
+    const enviando = tamsComSaldo.reduce((s,t)=>s+usado(t),0);
+    const fica = tamsComSaldo.reduce((s,t)=>s+Math.max(0,sobra[t]),0);
+    document.getElementById('dist_resumo').innerHTML = `
+      <div style="font-weight:600; font-size:13px;">Enviando ${enviando} pç · fica no estoque ${fica} pç</div>
+      <div class="item-note">${tamsComSaldo.map(t=>`<span style="${sobra[t]<0?'color:var(--perda); font-weight:700;':''}">${t}: ${sobra[t]}</span>`).join(' · ')}</div>
+      ${erro?'<div class="item-note" style="color:var(--perda); font-weight:600;">Tem tamanho passando do que existe no estoque.</div>':''}`;
+    linhas.forEach((l,i)=>{
+      const el = document.getElementById('dist_tot'+i);
+      if(el) el.textContent = somaTam(l.tam, tams)+' pç';
+    });
+  }
+
+  function renderLinhas(){
+    box.innerHTML = linhas.map((l,i)=>{
+      const pt = precoTxt(l.func);
+      return `<div class="card" style="padding:10px 12px; margin-bottom:10px;">
+        <div style="display:flex; gap:8px; align-items:center; margin-bottom:8px;">
+          <select class="dist_func" data-i="${i}" style="flex:1;">
+            <option value="">Costureira...</option>
+            ${costureiras.map(c=>`<option value="${escapeHtml(c.nome)}" ${l.func===c.nome?'selected':''}>${escapeHtml(c.nome)}</option>`).join('')}
+          </select>
+          <span id="dist_tot${i}" style="font-weight:700; white-space:nowrap;">0 pç</span>
+          ${linhas.length>1?`<button type="button" class="btn btn-danger dist_rm" data-i="${i}" style="padding:4px 10px;">✕</button>`:''}
+        </div>
+        <div class="row4" style="grid-template-columns:repeat(${Math.min(tamsComSaldo.length,4)},1fr);">
+          ${tamsComSaldo.map(t=>`<div class="field" style="margin-bottom:0;"><label>${t}</label><input class="dist_t" data-i="${i}" data-t="${t}" type="number" min="0" inputmode="numeric" value="${l.tam[t]||''}" placeholder="0"></div>`).join('')}
+        </div>
+        <div style="display:flex; gap:8px; align-items:center; margin-top:8px; flex-wrap:wrap;">
+          <button type="button" class="btn dist_resto" data-i="${i}" style="padding:4px 10px; font-size:11px;">Mandar todo o resto</button>
+          ${l.func ? (pt!==null
+            ? `<span class="item-note" style="margin:0;">Preço: ${pt}</span>`
+            : `<span class="item-note" style="margin:0; color:var(--perda);">Sem preço de "${escapeHtml(corte.produto)}" no cadastro dela.</span> <input class="dist_valor" data-i="${i}" type="number" min="0" step="0.01" placeholder="R$/pç" value="${l.valor}" style="width:90px;">`) : ''}
+        </div>
+      </div>`;
+    }).join('');
+    box.querySelectorAll('.dist_func').forEach(el=>{ el.onchange = ()=>{ linhas[el.dataset.i].func = el.value; renderLinhas(); }; });
+    box.querySelectorAll('.dist_t').forEach(el=>{ el.oninput = ()=>{ linhas[el.dataset.i].tam[el.dataset.t] = Math.max(0, Number(el.value)||0); atualizarResumo(); }; });
+    box.querySelectorAll('.dist_valor').forEach(el=>{ el.oninput = ()=>{ linhas[el.dataset.i].valor = el.value; }; });
+    box.querySelectorAll('.dist_rm').forEach(el=>{ el.onclick = ()=>{ linhas.splice(Number(el.dataset.i),1); renderLinhas(); }; });
+    box.querySelectorAll('.dist_resto').forEach(el=>{ el.onclick = ()=>{
+      const l = linhas[el.dataset.i];
+      tamsComSaldo.forEach(t=>{ const outros = usado(t) - Number(l.tam[t]||0); l.tam[t] = Math.max(0, saldo[t] - outros); });
+      renderLinhas();
+    }; });
+    atualizarResumo();
+  }
+
+  document.getElementById('dist_add').onclick = ()=>{ linhas.push({func:'', tam:{}, valor:''}); renderLinhas(); };
+  document.getElementById('dist_igual').onclick = ()=>{
+    if(linhas.length<2){ linhas.push({func:'', tam:{}, valor:''}); }
+    const n = linhas.length;
+    tamsComSaldo.forEach(t=>{
+      const base = Math.floor(saldo[t]/n); let resto = saldo[t] - base*n;
+      linhas.forEach(l=>{ l.tam[t] = base + (resto>0?1:0); if(resto>0) resto--; });
+    });
+    renderLinhas();
+  };
+  renderLinhas();
+
+  document.getElementById('dist_salvar').onclick = async ()=>{
+    const dataEnvio = document.getElementById('dist_data').value || todayStr();
+    const validas = linhas.filter(l=>somaTam(l.tam, tams)>0);
+    if(validas.length===0){ showToast('Coloque a quantidade de pelo menos uma costureira'); return; }
+    if(validas.some(l=>!l.func)){ showToast('Escolha a costureira de cada envio'); return; }
+    if(tamsComSaldo.some(t=>usado(t)>saldo[t])){ showToast('Tem tamanho passando do estoque'); return; }
+    const semPreco = validas.filter(l=>precoCostura(l.func, corte.produto)===null && !(Number(l.valor)>0));
+    if(semPreco.length && !confirm('Sem preço por peça para '+semPreco.map(l=>l.func).join(', ')+'. Registrar com R$ 0 e corrigir depois?')) return;
+    const resumo = [];
+    validas.forEach(l=>{
+      const manual = precoCostura(l.func, corte.produto)===null ? (Number(l.valor)||0) : null;
+      criarEnviosCostura(corte, l.func, l.tam, dataEnvio, manual);
+      resumo.push(l.func+' '+somaTam(l.tam, tams));
+    });
+    await saveProducao(); closeModal(); render();
+    const fica = saldoCorte(corte).total;
+    showToast('Enviado: '+resumo.join(', ')+(fica>0?' · ficou '+fica+' no estoque':''));
   };
 }
 
@@ -3519,18 +3760,13 @@ function openRetornoForm(loteId){
         <div class="field hint">Quer já enviar essas peças pra uma costureira agora, ou deixar no estoque pra decidir depois?</div>
         <div class="modal-actions">
           <button class="btn" id="btnFicaEstoque">Deixar no estoque</button>
-          <button class="btn btn-primary" id="btnEnviarAgora">Enviar para costureira agora</button>
+          <button class="btn btn-primary" id="btnEnviarAgora">Enviar / dividir p/ costureiras agora</button>
         </div>
       `);
       document.getElementById('btnFicaEstoque').onclick = ()=>{ closeModal(); };
       document.getElementById('btnEnviarAgora').onclick = ()=>{
         closeModal();
-        openProducaoForm({
-          produto: p.produto,
-          sistemaTamanho: p.sistemaTamanho,
-          tamanhos: tam,
-          loteCorteOrigemId: p.id
-        });
+        openDistribuirCorteForm(p.id);
       };
       return;
     }
@@ -3557,7 +3793,8 @@ function openRetornoForm(loteId){
       const calc = calcularPerdaNaoRetorno(p, qtdPerda);
       perdas.push({id:uid(), loteId:p.id, data:dataRetorno, produto:p.produto, quantidade:qtdPerda,
         valorMateriaPrima:calc.valorMateriaPrima, valorCorte:calc.valorCorte,
-        motivo:'Peça não retornou (perda)', valor:calc.valorTotal, funcionario:p.funcionario});
+        motivo:'Peça não retornou (perda)', valor:calc.valorTotal, funcionario:p.funcionario,
+        tamanhos:{...perda}, loteCorteOrigemId:p.loteCorteOrigemId||null});
       await savePerdas();
     }
     if(pesoNao>0){
@@ -3575,6 +3812,7 @@ function openRetornoForm(loteId){
     }
 
     if(qtdRestante>0){
+      let codigoParcial = '';
       if(qtd>0){
         // ainda sobra pendência: separa o que voltou agora num registro próprio (segue revisão/pagamento normalmente)
         const registro = JSON.parse(JSON.stringify(p));
@@ -3591,11 +3829,12 @@ function openRetornoForm(loteId){
         registro.valorTotal = qtd * Number(p.valorUnit||0);
         registro.pesoNaoCosturado = pesoNao;
         producao.push(registro);
+        codigoParcial = registro.codigoRevisao;
       }
       p.tamanhosEnviados = restante;
       p.quantidadeEnviada = qtdRestante;
       await saveProducao(); closeModal(); render();
-      showToast((qtdPerda>0?'Perda registrada. ':'')+'Retorno parcial registrado. Ainda faltam '+qtdRestante+' peça(s) pra retirar. Código: '+registro.codigoRevisao);
+      showToast((qtdPerda>0?'Perda registrada. ':'')+'Retorno parcial registrado. Ainda faltam '+qtdRestante+' peça(s) pra retirar.'+(codigoParcial?' Código: '+codigoParcial:''));
     }else{
       // fecha o lote: o que voltou agora é o retorno final (o resto, se houver, já virou perda acima)
       p.tamanhosRetornados = tam;
@@ -3617,18 +3856,44 @@ function tamsUniaoDeLotes(lotes){
   lotes.forEach(p => tamsDoLote(p).forEach(t=>usados.add(t)));
   return [...TAMS_ADULTO, ...TAMS_INFANTIL].filter(t=>usados.has(t));
 }
-function openRetornoCostureirasForm(){
+function openRetornoCostureirasForm(preSelecionada){
   const costureiras = [...new Set(producao.filter(p=>p.status==='enviado' && p.etapa==='costura').map(p=>p.funcionario))].sort();
   if(costureiras.length===0){ showToast('Nenhuma costureira com produção pendente'); return; }
+  const inicial = (preSelecionada && costureiras.includes(preSelecionada)) ? preSelecionada : costureiras[0];
 
-  let opcoes = costureiras.map(c=>`<option value="${c}">${escapeHtml(c)}</option>`).join('');
+  let opcoes = costureiras.map(c=>`<option value="${escapeHtml(c)}" ${c===inicial?'selected':''}>${escapeHtml(c)}</option>`).join('');
 
   const selectHtml = `<select id="retCostureira">${opcoes}</select>`;
+  // separa o que a costureira tem em mãos por corte (código), pra dar baixa no lote certo quando ela tem mais de um produto/cor
+  let loteEscolhido = '';
+  const gruposDaCostureira = lotes => {
+    const g = {};
+    lotes.forEach(p=>{
+      const chave = p.codigoRevisao || p.id;
+      if(!g[chave]){
+        const o = p.loteCorteOrigemId ? producao.find(x=>x.id===p.loteCorteOrigemId) : null;
+        g[chave] = {chave, lotes:[], produto:p.produto.replace(/\s+\d+\s+ao\s+\d+\s*$/i,''), cor:o?o.cor:'', data:p.dataEnvio};
+      }
+      g[chave].lotes.push(p);
+    });
+    return Object.values(g).sort((a,b)=>(a.data||'').localeCompare(b.data||'')).map(x=>{
+      const tams = tamsUniaoDeLotes(x.lotes); const tot = {};
+      x.lotes.forEach(p=>tams.forEach(t=>{ tot[t]=(tot[t]||0)+Number((p.tamanhosEnviados||{})[t]||0); }));
+      x.rotulo = x.produto+(x.cor?' '+x.cor:'')+' — '+somaTam(tot,tams)+' pç ('+tamsTexto(tot,tams)+') · desde '+fmtDateBR(x.data);
+      return x;
+    });
+  };
+  const lotesFiltrados = costureira => {
+    const todos = producao.filter(p=>p.funcionario===costureira && p.etapa==='costura' && p.status==='enviado');
+    return loteEscolhido ? todos.filter(p=>(p.codigoRevisao||p.id)===loteEscolhido) : todos;
+  };
   const camposlayout = (costureiraOverride) => {
     const el = document.getElementById('retCostureira');
     const costureira = costureiraOverride!==undefined ? costureiraOverride : (el ? el.value : costureiras[0]);
-    const lotesEnviados = producao.filter(p=>p.funcionario===costureira && p.etapa==='costura' && p.status==='enviado');
+    const todosLotes = producao.filter(p=>p.funcionario===costureira && p.etapa==='costura' && p.status==='enviado');
+    const lotesEnviados = lotesFiltrados(costureira);
     const tams = tamsUniaoDeLotes(lotesEnviados);
+    const grupos = gruposDaCostureira(todosLotes);
     const totaisEnviados = {};
     tams.forEach(t=>totaisEnviados[t]=0);
     lotesEnviados.forEach(p=>{
@@ -3640,7 +3905,11 @@ function openRetornoCostureirasForm(){
     const aguardandoStr = tams.map(t=>t+' '+totaisEnviados[t]).join(' · ');
 
     return `
-    <div class="field hint">${lotesEnviados.length} lote(s): Aguardando ${aguardandoStr} = ${totalEnviado} peças</div>
+    ${grupos.length>1 ? `<div class="field"><label>Do que ela trouxe?</label><select id="retLote">
+      <option value="">Tudo misturado (desconta do envio mais antigo)</option>
+      ${grupos.map(g=>`<option value="${escapeHtml(g.chave)}" ${loteEscolhido===g.chave?'selected':''}>${escapeHtml(g.rotulo)}</option>`).join('')}
+    </select></div>` : ''}
+    <div class="field hint">${grupos.length>1 && !loteEscolhido ? grupos.map(g=>escapeHtml(g.rotulo)).join('<br>')+'<br>' : ''}Aguardando ${aguardandoStr} = ${totalEnviado} peças</div>
     <div class="field"><label>Quanto voltou de cada tamanho</label></div>
     <div class="row4" style="grid-template-columns:repeat(${Math.min(tams.length,4)},1fr);">
       ${tams.map(t=>`<div class="field" style="margin-bottom:0;"><label>${t}</label><input class="ret_tam${t}" type="number" min="0" value="0"></div>`).join('')}
@@ -3663,7 +3932,7 @@ function openRetornoCostureirasForm(){
   openModal(`
     <h3>Registrar Retorno por Costureira</h3>
     <div class="field"><label>Selecione a costureira</label>${selectHtml}</div>
-    <div id="campos">${camposlayout(costureiras[0])}</div>
+    <div id="campos">${camposlayout(inicial)}</div>
     <div class="modal-actions">
       <button class="btn" onclick="closeModal()">Cancelar</button>
       <button class="btn btn-primary" id="saveRetornoCostureira">Salvar Retorno</button>
@@ -3677,6 +3946,8 @@ function openRetornoCostureirasForm(){
 
   function atualizarCampos(){
     camposDiv.innerHTML = camposlayout();
+    const selLote = document.getElementById('retLote');
+    if(selLote) selLote.onchange = ()=>{ loteEscolhido = selLote.value; atualizarCampos(); };
     if(document.getElementById('ret_pago')){
       document.getElementById('ret_pago').onchange = ()=>{
         document.getElementById('wrapDataPag').style.display = document.getElementById('ret_pago').checked ? 'block' : 'none';
@@ -3684,7 +3955,8 @@ function openRetornoCostureirasForm(){
     }
   }
 
-  selCostureira.onchange = atualizarCampos;
+  selCostureira.onchange = ()=>{ loteEscolhido = ''; atualizarCampos(); };
+  atualizarCampos();
   chkPago.onchange = ()=>{ wrapDataPag.style.display = chkPago.checked ? 'block' : 'none'; };
 
   document.getElementById('saveRetornoCostureira').onclick = async ()=>{
@@ -3694,7 +3966,7 @@ function openRetornoCostureirasForm(){
     const pagoNaRetirada = document.getElementById('ret_pago').checked;
     const dataPag = pagoNaRetirada ? document.getElementById('ret_dataPag').value : null;
 
-    let lotesEnviados = producao.filter(p=>p.funcionario===costureira && p.etapa==='costura' && p.status==='enviado');
+    let lotesEnviados = lotesFiltrados(costureira);
     if(lotesEnviados.length===0){ showToast('Nenhum lote pendente'); return; }
     const tams = tamsUniaoDeLotes(lotesEnviados);
 
@@ -3751,7 +4023,8 @@ function openRetornoCostureirasForm(){
         const calc = calcularPerdaNaoRetorno(lote, qtdPerdaLote);
         perdas.push({id:uid(), loteId:lote.id, data:dataRetorno, produto:lote.produto, quantidade:qtdPerdaLote,
           valorMateriaPrima:calc.valorMateriaPrima, valorCorte:calc.valorCorte,
-          motivo:'Peça não retornou (perda)', valor:calc.valorTotal, funcionario:costureira});
+          motivo:'Peça não retornou (perda)', valor:calc.valorTotal, funcionario:costureira,
+          tamanhos:{...tamPerdaLote}, loteCorteOrigemId:lote.loteCorteOrigemId||null});
         qtdPerdaTotal += qtdPerdaLote;
       }
 
